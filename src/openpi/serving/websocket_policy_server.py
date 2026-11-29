@@ -55,10 +55,19 @@ class WebsocketPolicyServer:
         while True:
             try:
                 start_time = time.monotonic()
-                obs = msgpack_numpy.unpackb(await websocket.recv())
+                request = msgpack_numpy.unpackb(await websocket.recv())
 
                 infer_time = time.monotonic()
-                action = self._policy.infer(obs)
+                if "obs" in request:
+                    # openpi05-rtc clients send an envelope; ordinary OpenPI
+                    # clients still send the observation dictionary directly.
+                    obs = request["obs"]
+                    if request.get("use_rtc", False):
+                        action = self._policy.infer(obs, request.get("prev_action"), use_rtc=True)
+                    else:
+                        action = self._policy.infer(obs)
+                else:
+                    action = self._policy.infer(request)
                 infer_time = time.monotonic() - infer_time
 
                 action["server_timing"] = {

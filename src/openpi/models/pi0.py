@@ -340,7 +340,12 @@ class Pi0(_model.BaseModel):
             if wavelet_info is not None and wavelet_info.get("wavelet_gate_mean") is not None:
                 metrics["wavelet_gate_mean"] = wavelet_info["wavelet_gate_mean"]
             if wavelet_info is not None:
-                for key in ("wavelet_gate_A_mean", "wavelet_gate_D1_mean", "wavelet_gate_D2_mean", "wavelet_gate_D3_mean"):
+                for key in (
+                    "wavelet_gate_A_mean",
+                    "wavelet_gate_D1_mean",
+                    "wavelet_gate_D2_mean",
+                    "wavelet_gate_D3_mean",
+                ):
                     if key in wavelet_info:
                         metrics[key] = wavelet_info[key]
 
@@ -357,6 +362,70 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        return self._sample_actions(rng, observation, num_steps=num_steps, noise=noise)
+
+    def guided_inference(
+        self,
+        rng: at.KeyArrayLike,
+        prev_action: _model.Actions,
+        observation: _model.Observation,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        s: int = 15,
+        d: int = 15,
+        beta: float = 8.0,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+        action_mask: at.Float[at.Array, " ad"] | None = None,
+    ) -> _model.Actions:
+        """RTC guidance in normalized, time-domain action space.
+
+        ``prev_action`` is the full previous chunk, re-expressed in the action
+        coordinates of the current observation by the client. Its first ``s``
+        steps have already executed when this observation was captured. The next
+        ``d`` steps execute while inference is in flight. Keep ``s`` and ``d``
+        static when JIT-compiling this method.
+
+        ``action_mask`` optionally excludes grippers/padding from guidance; its
+        default guides all dimensions without assuming a robot joint layout.
+        """
+        if s < 0 or d < 0 or s >= self.action_horizon or s + d > self.action_horizon:
+            raise ValueError(
+                f"RTC requires 0 <= s < action_horizon and 0 <= d <= action_horizon - s; "
+                f"got s={s}, d={d}, action_horizon={self.action_horizon}. "
+                "Use a checkpoint/config trained with a compatible action horizon."
+            )
+        expected_shape = (observation.state.shape[0], self.action_horizon, self.action_dim)
+        if prev_action.shape != expected_shape:
+            raise ValueError(f"prev_action must have shape {expected_shape}, got {prev_action.shape}")
+        if noise is not None and noise.shape != expected_shape:
+            raise ValueError(f"noise must have shape {expected_shape}, got {noise.shape}")
+        if action_mask is not None and action_mask.shape != (self.action_dim,):
+            raise ValueError(f"action_mask must have shape ({self.action_dim},), got {action_mask.shape}")
+        return self._sample_actions(
+            rng,
+            observation,
+            num_steps=num_steps,
+            noise=noise,
+            prev_action=prev_action,
+            s=s,
+            d=d,
+            beta=beta,
+            action_mask=action_mask,
+        )
+
+    def _sample_actions(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        *,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+        prev_action: _model.Actions | None = None,
+        s: int = 15,
+        d: int = 15,
+        beta: float = 8.0,
+        action_mask: at.Float[at.Array, " ad"] | None = None,
+    ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -371,8 +440,19 @@ class Pi0(_model.BaseModel):
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
 
-        def step(carry):
-            x_t, time = carry
+        if prev_action is not None:
+            # New chunk index 0 aligns with old chunk index s, not s + d.
+            target = jnp.concatenate([prev_action[:, s:, :], jnp.zeros_like(prev_action[:, :s, :])], axis=1)
+            index = jnp.arange(self.action_horizon)
+            overlap = self.action_horizon - s
+            c = (overlap - index) / (overlap - d + 1)
+            decay = c * jnp.expm1(c) / jnp.expm1(1.0)
+            weights = jnp.where(index < d, 1.0, jnp.where(index < overlap, decay, 0.0))
+            weights = weights[None, :, None]
+            if action_mask is not None:
+                weights = weights * jnp.asarray(action_mask)[None, None, :]
+
+        def predict_velocity(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
                 observation, x_t, jnp.broadcast_to(time, batch_size)
             )
@@ -403,11 +483,31 @@ class Pi0(_model.BaseModel):
             assert prefix_out is None
             action_token_outputs = suffix_out[:, -self.action_horizon :]
             v_t, _ = self._predict_action_velocity(x_t, action_token_outputs)
+            return v_t
+
+        def step(carry):
+            x_t, time = carry
+            if prev_action is None:
+                v_t = predict_velocity(x_t, time)
+            else:
+
+                def denoise(actions):
+                    velocity = predict_velocity(actions, time)
+                    # _predict_action_velocity includes the differentiable Haar
+                    # synthesis, so VJP traverses the complete WaFM velocity head.
+                    return actions - time * velocity, velocity
+
+                (clean_actions, v_t), pullback = jax.vjp(denoise, x_t)
+                error = weights * (target - clean_actions)
+                (correction,) = pullback((error, jnp.zeros_like(v_t)))
+                r_t = time**2 / (time**2 + (1 - time) ** 2)
+                scale = jnp.minimum(beta, time / ((1 - time) * r_t**2 + 1e-6))
+                v_t = v_t - scale * correction
 
             return x_t + dt * v_t, time + dt
 
         def cond(carry):
-            x_t, time = carry
+            _, time = carry
             # robust to floating-point error
             return time >= -dt / 2
 
