@@ -48,6 +48,9 @@ class Args:
 
     # Port to serve the policy on.
     port: int = 8000
+    # Remove the initial noise mean over the action horizon for JAX Pi0/Pi0.5 policies.
+    temporal_mean_removal: bool = False
+
     # Record the policy's behavior for debugging.
     record: bool = False
 
@@ -76,29 +79,42 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
 }
 
 
-def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) -> _policy.Policy:
+def create_default_policy(
+    env: EnvMode, *, default_prompt: str | None = None, sample_kwargs: dict[str, bool] | None = None
+) -> _policy.Policy:
     """Create a default policy for the given environment."""
     if checkpoint := DEFAULT_CHECKPOINT.get(env):
         return _policy_config.create_trained_policy(
-            _config.get_config(checkpoint.config), checkpoint.dir, default_prompt=default_prompt
+            _config.get_config(checkpoint.config),
+            checkpoint.dir,
+            default_prompt=default_prompt,
+            sample_kwargs=sample_kwargs,
         )
     raise ValueError(f"Unsupported environment mode: {env}")
 
 
 def create_policy(args: Args) -> _policy.Policy:
     """Create a policy from the given arguments."""
+    sample_kwargs = {"temporal_mean_removal": True} if args.temporal_mean_removal else None
     match args.policy:
         case Checkpoint():
             return _policy_config.create_trained_policy(
-                _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
+                _config.get_config(args.policy.config),
+                args.policy.dir,
+                default_prompt=args.default_prompt,
+                sample_kwargs=sample_kwargs,
             )
         case Default():
-            return create_default_policy(args.env, default_prompt=args.default_prompt)
+            return create_default_policy(
+                args.env, default_prompt=args.default_prompt, sample_kwargs=sample_kwargs
+            )
 
 
 def main(args: Args) -> None:
     policy = create_policy(args)
     policy_metadata = policy.metadata
+    if args.temporal_mean_removal:
+        logging.info("Temporal mean removal enabled for initial action noise")
 
     # Record the policy's behavior.
     if args.record:
