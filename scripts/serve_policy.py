@@ -2,6 +2,7 @@ import dataclasses
 import enum
 import logging
 import socket
+from typing import Literal
 
 import tyro
 
@@ -50,6 +51,8 @@ class Args:
     port: int = 8000
     # Remove the initial noise mean over the action horizon for JAX Pi0/Pi0.5 policies.
     temporal_mean_removal: bool = False
+    # Select the initial-noise region to center when temporal mean removal is enabled.
+    temporal_mean_removal_scope: Literal["full", "arm-first-8"] = "full"
 
     # Record the policy's behavior for debugging.
     record: bool = False
@@ -95,7 +98,15 @@ def create_default_policy(
 
 def create_policy(args: Args) -> _policy.Policy:
     """Create a policy from the given arguments."""
-    sample_kwargs = {"temporal_mean_removal": True} if args.temporal_mean_removal else None
+    arm_first_8 = args.temporal_mean_removal_scope == "arm-first-8"
+    if arm_first_8 and not args.temporal_mean_removal:
+        raise ValueError("arm-first-8 scope requires --temporal-mean-removal")
+    sample_kwargs = None
+    if args.temporal_mean_removal:
+        sample_kwargs = {
+            "temporal_mean_removal": True,
+            "temporal_mean_removal_arm_first_8": arm_first_8,
+        }
     match args.policy:
         case Checkpoint():
             return _policy_config.create_trained_policy(
@@ -114,7 +125,9 @@ def main(args: Args) -> None:
     policy = create_policy(args)
     policy_metadata = policy.metadata
     if args.temporal_mean_removal:
-        logging.info("Temporal mean removal enabled for initial action noise")
+        logging.info(
+            "Temporal mean removal enabled for initial action noise (scope: %s)", args.temporal_mean_removal_scope
+        )
 
     # Record the policy's behavior.
     if args.record:
